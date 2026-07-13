@@ -146,7 +146,7 @@ describe('createRunner', () => {
     await flush(); await flush();
   });
 
-  test('background failure marks the snapshot failed and preserves counts', async () => {
+  test('background failure before any progress marks the snapshot failed', async () => {
     const deps = {
       ...baseDeps(db, async (id) => orgData(id)),
       checkIpLeak: async () => { throw new Error('IP leak: VPN down'); },
@@ -158,6 +158,32 @@ describe('createRunner', () => {
 
     const row = db.raw.prepare('SELECT status FROM snapshots WHERE id = ?').get(snapshotId);
     assert.equal(row.status, 'failed');
+    assert.equal(runner.isRunning(), false);
+  });
+
+  test('background failure AFTER progress preserves the persisted non-zero counts', async () => {
+    // snapshotProgressEveryN=1 (from baseDeps) persists progress after every org.
+    // First org succeeds -> updateSnapshotProgress({processed:1, saved:1}) is written.
+    // Then the loop's post-iteration `sleep` throws, rejecting runSnapshot AFTER
+    // that persistence. This guards Fix 1: the .catch must keep the persisted
+    // counts, not hardcode zeros. Reverting the fix (processed:0, saved:0) fails here.
+    let sleepCalls = 0;
+    const deps = {
+      ...baseDeps(db, async (id) => orgData(id)),
+      sleep: async () => {
+        sleepCalls += 1;
+        if (sleepCalls === 2) throw new Error('boom after progress');
+      },
+    };
+    const runner = createRunner(deps);
+    const { snapshotId } = runner.start();
+
+    await flush(); await flush(); await flush();
+
+    const row = db.raw.prepare('SELECT status, processed, saved FROM snapshots WHERE id = ?').get(snapshotId);
+    assert.equal(row.status, 'failed');
+    assert.ok(row.processed >= 1, `expected processed >= 1, got ${row.processed}`);
+    assert.ok(row.saved >= 1, `expected saved >= 1, got ${row.saved}`);
     assert.equal(runner.isRunning(), false);
   });
 });
