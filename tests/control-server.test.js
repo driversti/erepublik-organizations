@@ -17,16 +17,24 @@ function makeRunner({ running = false } = {}) {
 describe('control server', () => {
   const token = 'secret-token';
 
-  test('POST /run without token → 401', async () => {
-    const app = createControlServer({ runner: makeRunner(), token });
+  test('POST /run without token → 401 and does not call start()', async () => {
+    const runner = makeRunner();
+    let startCalls = 0;
+    runner.start = () => { startCalls++; return { snapshotId: 42 }; };
+    const app = createControlServer({ runner, token });
     const res = await request(app).post('/run');
     assert.equal(res.status, 401);
+    assert.equal(startCalls, 0);
   });
 
-  test('POST /run with wrong token → 401', async () => {
-    const app = createControlServer({ runner: makeRunner(), token });
+  test('POST /run with wrong token → 401 and does not call start()', async () => {
+    const runner = makeRunner();
+    let startCalls = 0;
+    runner.start = () => { startCalls++; return { snapshotId: 42 }; };
+    const app = createControlServer({ runner, token });
     const res = await request(app).post('/run').set('X-Crawler-Token', 'nope');
     assert.equal(res.status, 401);
+    assert.equal(startCalls, 0);
   });
 
   test('POST /run with valid token → 202 + snapshotId', async () => {
@@ -41,6 +49,14 @@ describe('control server', () => {
     const res = await request(app).post('/run').set('X-Crawler-Token', token);
     assert.equal(res.status, 409);
     assert.equal(res.body.snapshotId, 9);
+  });
+
+  test('POST /run when start() throws a plain error → 500', async () => {
+    const runner = makeRunner();
+    runner.start = () => { throw new Error('boom'); };
+    const app = createControlServer({ runner, token });
+    const res = await request(app).post('/run').set('X-Crawler-Token', token);
+    assert.equal(res.status, 500);
   });
 
   test('GET /status returns runner status', async () => {
