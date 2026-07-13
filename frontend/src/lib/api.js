@@ -37,3 +37,17 @@ export function getStatsWealth() {
 export function getStatsTimeline() {
   return get('/stats/timeline');
 }
+
+export async function runSnapshot(password) {
+  const res = await fetch(`${BASE}/snapshot/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+export function getSnapshotStatus() {
+  return get('/snapshot/status');
+}

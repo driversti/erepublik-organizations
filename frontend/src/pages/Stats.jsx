@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getStats, getStatsCountries, getStatsWealth, getStatsTimeline } from '../lib/api.js';
 import { formatCurrency, formatGold } from '../lib/format.js';
+import SnapshotButton from '../components/SnapshotButton.jsx';
 
 function StatCard({ label, value, sub }) {
   return (
@@ -190,6 +191,8 @@ export default function Stats() {
 
   return (
     <div className="space-y-6">
+      <SnapshotButton />
+
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <StatCard label="Total orgs" value={stats.total.toLocaleString()} />
         <StatCard label="Alive"      value={stats.alive.toLocaleString()} />
