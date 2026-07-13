@@ -33,17 +33,22 @@ export default function SnapshotButton() {
     e.preventDefault();
     setSubmitting(true);
     setError('');
-    const { status: code, body } = await runSnapshot(password);
-    setSubmitting(false);
-    if (code === 202) {
-      setShowModal(false);
-      setPassword('');
-      refresh();
-    } else if (code === 401) setError('Невірний пароль');
-    else if (code === 409) { setError('Прогін уже виконується'); refresh(); }
-    else if (code === 429) setError('Забагато спроб, зачекай хвилину');
-    else if (code === 503) setError('Функція вимкнена на сервері');
-    else setError(body?.error || 'Помилка запуску');
+    try {
+      const { status: code, body } = await runSnapshot(password);
+      if (code === 202) {
+        setShowModal(false);
+        setPassword('');
+        refresh();
+      } else if (code === 401) setError('Невірний пароль');
+      else if (code === 409) { setError('Прогін уже виконується'); refresh(); }
+      else if (code === 429) setError('Забагато спроб, зачекай хвилину');
+      else if (code === 503) setError('Функція вимкнена на сервері');
+      else setError(body?.error || 'Помилка запуску');
+    } catch {
+      setError('Помилка мережі, спробуй ще');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   const label = status?.finished_at
@@ -60,7 +65,7 @@ export default function SnapshotButton() {
           </span>
         )}
         <button
-          onClick={() => setShowModal(true)}
+          onClick={() => { setError(''); setShowModal(true); }}
           disabled={isRunning}
           className="px-3 py-1.5 text-sm rounded-md font-medium bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
