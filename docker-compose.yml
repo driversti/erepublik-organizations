@@ -22,7 +22,7 @@ services:
     container_name: eorganizations-datasette
     command: datasette /data/orgs.db --host 0.0.0.0 --port 8001 --setting sql_time_limit_ms 5000
     volumes:
-      - ./data:/data
+      - ./data:/data:ro
     ports:
       - "8001:8001"
     restart: unless-stopped
@@ -43,6 +43,7 @@ services:
       - TZ=America/Los_Angeles
       - HTTP_CONTROL_SERVER_ADDRESS=:8000
       - HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"none"}
+      - FIREWALL_INPUT_PORTS=7070
     volumes:
       - ./gluetun:/gluetun
     restart: unless-stopped

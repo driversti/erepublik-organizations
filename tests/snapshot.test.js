@@ -1,7 +1,7 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { runSnapshot, createRunner } from '../lib/snapshot.js';
+import { runSnapshot, createRunner, reconcileStaleRuns } from '../lib/snapshot.js';
 import { parseOrg, is404, isRetryableError } from '../lib/fetch.js';
 
 // Build an in-memory DB module-compatible facade matching lib/db.js methods.
@@ -185,5 +185,28 @@ describe('createRunner', () => {
     assert.ok(row.processed >= 1, `expected processed >= 1, got ${row.processed}`);
     assert.ok(row.saved >= 1, `expected saved >= 1, got ${row.saved}`);
     assert.equal(runner.isRunning(), false);
+  });
+});
+
+describe('reconcileStaleRuns', () => {
+  let db;
+  beforeEach(() => { db = makeDb(); });
+
+  test('marks a stale running snapshot as stopped and returns its id', () => {
+    const sid = db.createSnapshot('t');
+    assert.ok(db.getRunningSnapshot());
+
+    const result = reconcileStaleRuns(db);
+
+    assert.equal(result, sid);
+    assert.equal(db.getRunningSnapshot(), undefined);
+    const row = db.raw.prepare('SELECT status FROM snapshots WHERE id = ?').get(sid);
+    assert.equal(row.status, 'stopped');
+  });
+
+  test('is a no-op when there is no running snapshot', () => {
+    assert.equal(db.getRunningSnapshot(), undefined);
+    const result = reconcileStaleRuns(db);
+    assert.equal(result, null);
   });
 });

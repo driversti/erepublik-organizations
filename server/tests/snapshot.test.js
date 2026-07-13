@@ -63,6 +63,13 @@ describe('POST /api/snapshot/run', () => {
     assert.equal(res.status, 502);
   });
 
+  test('502 (not 401) when crawler rejects our token, with correct local password', async () => {
+    globalThis.fetch = async () => ({ status: 401, json: async () => ({ error: 'unauthorized' }) });
+    const res = await request(app).post('/api/snapshot/run').send({ password: 'letmein' });
+    assert.equal(res.status, 502);
+    assert.equal(res.body.error, 'crawler auth misconfigured');
+  });
+
   test('429 after too many attempts', async () => {
     globalThis.fetch = async () => ({ status: 401, json: async () => ({}) });
     let last;

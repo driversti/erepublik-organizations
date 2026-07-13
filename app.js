@@ -4,7 +4,7 @@ import { sendTelegram } from './lib/telegram.js';
 import { checkIpLeak, rotateVpn } from './lib/vpn.js';
 import * as db from './lib/db.js';
 import { fetchOrg, parseOrg, is404, isRetryableError } from './lib/fetch.js';
-import { createRunner } from './lib/snapshot.js';
+import { createRunner, reconcileStaleRuns } from './lib/snapshot.js';
 import { createControlServer } from './lib/control-server.js';
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -52,6 +52,7 @@ function daemon() {
     console.error('[fatal] CRAWLER_TOKEN is required in daemon mode');
     process.exit(1);
   }
+  reconcileStaleRuns(db);
   const runner = createRunner(deps);
   const app = createControlServer({ runner, token: config.crawlerToken });
   const server = app.listen(config.controlPort, () => {

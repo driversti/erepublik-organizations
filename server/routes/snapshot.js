@@ -38,6 +38,7 @@ router.post('/snapshot/run', async (req, res) => {
       method: 'POST',
       headers: { 'X-Crawler-Token': process.env.CRAWLER_TOKEN || '' },
     });
+    if (r.status === 401) return res.status(502).json({ error: 'crawler auth misconfigured' });
     const body = await r.json().catch(() => ({}));
     return res.status(r.status).json(body);
   } catch (e) {
