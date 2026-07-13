@@ -1,208 +1,85 @@
 import { readFileSync } from 'fs';
-import { gotScraping } from 'got-scraping';
 import config from './lib/config.js';
 import { sendTelegram } from './lib/telegram.js';
 import { checkIpLeak, rotateVpn } from './lib/vpn.js';
-import { loadExistingIds, saveOrg, saveFailed, countOrgs } from './lib/db.js';
+import * as db from './lib/db.js';
+import { fetchOrg, parseOrg, is404, isRetryableError } from './lib/fetch.js';
+import { createRunner } from './lib/snapshot.js';
+import { createControlServer } from './lib/control-server.js';
 
-const API_URL = 'https://www.erepublik.com/en/main/citizen-profile-json-global/';
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-let processed = 0;
-let saved = 0;
-let errorCount = 0;
-let startTime;
-let shuttingDown = false;
+const deps = {
+  db, fetchOrg, parseOrg, is404, isRetryableError,
+  checkIpLeak, rotateVpn, sendTelegram, sleep, config,
+};
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// --- Legacy one-shot CSV backfill (not wired to the button) ---
+async function backfill() {
+  const csv = readFileSync(config.orgsCsvPath, 'utf-8');
+  const allIds = csv.trim().split('\n').map((l) => parseInt(l.split(',')[0], 10)).filter((n) => !isNaN(n));
+  const existing = db.loadExistingIds();
+  const pending = allIds.filter((id) => !existing.has(id));
+  console.log(`[backfill] total=${allIds.length} existing=${existing.size} pending=${pending.length}`);
+  if (pending.length === 0) { console.log('[backfill] nothing to do'); return; }
+
+  const { ip } = await checkIpLeak();
+  let currentIp = ip;
+  for (const id of pending) {
+    for (let rotation = 0; rotation < config.maxVpnRotationsPerRequest; rotation++) {
+      let done = false;
+      for (let retry = 0; retry < config.backoffSteps.length; retry++) {
+        try {
+          db.saveOrg(parseOrg(await fetchOrg(id)));
+          done = true; break;
+        } catch (err) {
+          if (is404(err)) { db.saveFailed(id, '404 Not Found'); done = true; break; }
+          if (!isRetryableError(err)) { db.saveFailed(id, err.message); done = true; break; }
+          await sleep(config.backoffSteps[retry]);
+        }
+      }
+      if (done) break;
+      currentIp = await rotateVpn(currentIp);
+    }
+    await sleep(config.baseDelayMs);
+  }
+  console.log('[backfill] complete');
 }
 
-function withJitter(ms) {
-  const jitter = ms * config.jitterPercent;
-  return ms + (Math.random() * 2 - 1) * jitter;
-}
-
-function isCloudflareResponse(body) {
-  if (typeof body !== 'string') return false;
-  return body.includes('Cloudflare') || body.includes('cf-browser-verification') || body.includes('challenge-platform');
-}
-
-function formatDuration(ms) {
-  const hours = Math.floor(ms / 3600000);
-  const mins = Math.floor((ms % 3600000) / 60000);
-  return hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-}
-
-function parseOrg(data) {
-  const accounts = data.organization?.accounts || [];
-  const currency = accounts.find((a) => a.type === 'currency')?.amount ?? null;
-  const gold = accounts.find((a) => a.type === 'gold')?.amount ?? null;
-
-  return {
-    id: data.citizen.id,
-    name: data.citizen.name,
-    created_at: data.citizen.created_at,
-    is_alive: data.citizen.is_alive ? 1 : 0,
-    is_banned: data.isBanned ? 1 : 0,
-    avatar: data.citizen.avatar || null,
-    about_me: data.aboutMe || null,
-    country: data.location?.citizenshipCountry?.name || null,
-    currency,
-    gold,
-    newspaper_id: data.newspaper?.id || null,
-    newspaper_name: data.newspaper?.name || null,
-    friends_count: data.friends?.number ?? null,
-  };
-}
-
-async function fetchOrg(id) {
-  const response = await gotScraping.get(`${API_URL}${id}`, {
-    responseType: 'json',
-    timeout: { request: 15000 },
+// --- Daemon mode: control server + idle until POST /run ---
+function daemon() {
+  if (!config.crawlerToken) {
+    console.error('[fatal] CRAWLER_TOKEN is required in daemon mode');
+    process.exit(1);
+  }
+  const runner = createRunner(deps);
+  const app = createControlServer({ runner, token: config.crawlerToken });
+  const server = app.listen(config.controlPort, () => {
+    console.log(`[control] listening on :${config.controlPort}`);
   });
 
-  if (typeof response.body === 'string') {
-    if (isCloudflareResponse(response.body)) {
-      throw Object.assign(new Error('Cloudflare challenge detected'), { code: 'CLOUDFLARE' });
+  const shutdown = () => {
+    console.log('[shutdown] signal received');
+    const running = db.getRunningSnapshot();
+    if (running) {
+      db.finishSnapshot(running.id, {
+        status: 'stopped', finishedAt: new Date().toISOString(),
+        processed: running.processed, saved: running.saved, errors: running.errors,
+      });
     }
-    throw Object.assign(new Error('Non-JSON response'), { code: 'BAD_RESPONSE' });
-  }
-
-  return response.body;
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
-function isRetryableError(err) {
-  if (err.code === 'CLOUDFLARE' || err.code === 'BAD_RESPONSE') return true;
-  if (err.response) {
-    const status = err.response.statusCode;
-    return status === 403 || status === 429 || status >= 500;
-  }
-  return !err.response || err.code === 'ETIMEDOUT' || err.code === 'ECONNREFUSED' || err.code === 'ENOTFOUND';
+if (process.argv.includes('--backfill')) {
+  backfill().catch(async (err) => {
+    console.error(`[fatal] backfill: ${err.message}`);
+    await sendTelegram(`💀 Backfill fatal: ${err.message}`);
+    process.exit(1);
+  });
+} else {
+  daemon();
 }
-
-function is404(err) {
-  return err.response && err.response.statusCode === 404;
-}
-
-async function processId(id, currentIp) {
-  let ip = currentIp;
-
-  for (let vpnRotation = 0; vpnRotation < config.maxVpnRotationsPerRequest; vpnRotation++) {
-    for (let retry = 0; retry < config.backoffSteps.length; retry++) {
-      try {
-        const data = await fetchOrg(id);
-        const org = parseOrg(data);
-        saveOrg(org);
-        saved++;
-        console.log(`[ok] ${org.id} | ${org.name} | ${org.country} | CC: ${org.currency} | G: ${org.gold}`);
-        return ip;
-      } catch (err) {
-        if (is404(err)) {
-          // Org deleted or never existed — save minimal tombstone to skip on resume
-          saveFailed(id, '404 Not Found');
-          return ip;
-        }
-
-        if (!isRetryableError(err)) {
-          errorCount++;
-          saveFailed(id, err.message);
-          console.error(`[error] ID ${id}: ${err.message}`);
-          return ip;
-        }
-
-        const delay = withJitter(config.backoffSteps[retry]);
-        console.warn(`[retry] ID ${id}: ${err.message} (retry ${retry + 1}/${config.backoffSteps.length}, wait ${Math.round(delay)}ms)`);
-        await sleep(delay);
-      }
-    }
-
-    console.warn(`[vpn] Backoff exhausted for ID ${id}. Rotating VPN (attempt ${vpnRotation + 1}/${config.maxVpnRotationsPerRequest})...`);
-    ip = await rotateVpn(ip);
-  }
-
-  errorCount++;
-  const errorMsg = `All retries + ${config.maxVpnRotationsPerRequest} VPN rotations exhausted`;
-  saveFailed(id, errorMsg);
-  const msg = `❌ Gave up on ID ${id}: ${errorMsg}`;
-  console.error(msg);
-  await sendTelegram(msg);
-  return ip;
-}
-
-function loadPendingIds() {
-  const csv = readFileSync(config.orgsCsvPath, 'utf-8');
-  const allIds = csv
-    .trim()
-    .split('\n')
-    .map((line) => parseInt(line.split(',')[0], 10))
-    .filter((id) => !isNaN(id));
-
-  const existing = loadExistingIds();
-  const pending = allIds.filter((id) => !existing.has(id));
-
-  console.log(`[init] Total orgs in CSV: ${allIds.length} | Already fetched: ${existing.size} | Pending: ${pending.length}`);
-  return pending;
-}
-
-async function sendProgress(current, total) {
-  const elapsed = Date.now() - startTime;
-  const pct = ((processed / total) * 100).toFixed(1);
-  const speed = processed > 0 ? ((processed / elapsed) * 60000).toFixed(0) : '0';
-  const msg = `📊 Progress: ${processed}/${total} (${pct}%) | Saved: ${saved} | Errors: ${errorCount} | Speed: ${speed}/min | Last ID: ${current}`;
-  console.log(msg);
-  await sendTelegram(msg);
-}
-
-async function main() {
-  const pending = loadPendingIds();
-
-  if (pending.length === 0) {
-    console.log('All organizations already fetched. Exiting.');
-    process.exit(0);
-  }
-
-  const { ip, country } = await checkIpLeak();
-  let currentIp = ip;
-
-  const startMsg = `🚀 eOrganizations crawler started. Pending: ${pending.length}. IP: ${ip} (${country})`;
-  console.log(startMsg);
-  await sendTelegram(startMsg);
-
-  startTime = Date.now();
-
-  for (const id of pending) {
-    if (shuttingDown) break;
-
-    currentIp = await processId(id, currentIp);
-    processed++;
-
-    if (processed % config.progressEveryN === 0) {
-      await sendProgress(id, pending.length);
-    }
-
-    await sleep(withJitter(config.baseDelayMs));
-  }
-
-  if (shuttingDown) {
-    const msg = `🛑 Crawler stopped gracefully. Processed: ${processed}/${pending.length}`;
-    console.log(msg);
-    await sendTelegram(msg);
-    process.exit(0);
-  }
-
-  const elapsed = formatDuration(Date.now() - startTime);
-  const total = countOrgs();
-  const msg = `✅ Done. Fetched: ${saved} new orgs. Errors: ${errorCount}. Total in DB: ${total}. Duration: ${elapsed}`;
-  console.log(msg);
-  await sendTelegram(msg);
-}
-
-process.on('SIGTERM', () => { shuttingDown = true; console.log('[shutdown] SIGTERM received.'); });
-process.on('SIGINT',  () => { shuttingDown = true; console.log('[shutdown] SIGINT received.'); });
-
-main().catch(async (err) => {
-  const msg = `💀 Fatal error: ${err.message}`;
-  console.error(msg, err.stack);
-  await sendTelegram(msg);
-  process.exit(1);
-});
