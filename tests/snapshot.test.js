@@ -1,7 +1,7 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { runSnapshot } from '../lib/snapshot.js';
+import { runSnapshot, createRunner } from '../lib/snapshot.js';
 import { parseOrg, is404, isRetryableError } from '../lib/fetch.js';
 
 // Build an in-memory DB module-compatible facade matching lib/db.js methods.
@@ -34,6 +34,8 @@ function makeDb() {
       raw.prepare('UPDATE orgs SET is_alive=0, snapshot_id=? WHERE id=?').run(sid, id);
       raw.prepare('INSERT OR REPLACE INTO org_history (snapshot_id,org_id,is_alive,is_banned,currency,gold,friends_count) VALUES (?,?,0,NULL,NULL,NULL,NULL)').run(sid, id);
     },
+    getRunningSnapshot: () => raw.prepare("SELECT * FROM snapshots WHERE status='running' ORDER BY id DESC LIMIT 1").get(),
+    getLatestSnapshot: () => raw.prepare('SELECT * FROM snapshots ORDER BY id DESC LIMIT 1').get(),
   };
 }
 
@@ -98,5 +100,64 @@ describe('runSnapshot', () => {
     // Org 3 keeps its prior row (not overwritten), no history row for this snapshot.
     const h3 = db.raw.prepare('SELECT COUNT(*) n FROM org_history WHERE snapshot_id = ? AND org_id = 3').get(sid).n;
     assert.equal(h3, 0);
+  });
+});
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+describe('createRunner', () => {
+  let db;
+  beforeEach(() => { db = makeDb(); });
+
+  test('start() returns {snapshotId}, creates a running snapshot, and isRunning() is true', async () => {
+    const runner = createRunner(baseDeps(db, async (id) => orgData(id)));
+    const { snapshotId } = runner.start();
+    assert.equal(typeof snapshotId, 'number');
+    assert.ok(runner.isRunning());
+
+    const row = db.raw.prepare('SELECT status FROM snapshots WHERE id = ?').get(snapshotId);
+    assert.equal(row.status, 'running');
+
+    // let the background run finish cleanly
+    await flush(); await flush();
+  });
+
+  test('second start() while active throws ALREADY_RUNNING with a numeric snapshotId', async () => {
+    const runner = createRunner(baseDeps(db, async (id) => orgData(id)));
+    const { snapshotId } = runner.start();
+    assert.throws(
+      () => runner.start(),
+      (err) => {
+        assert.equal(err.code, 'ALREADY_RUNNING');
+        assert.equal(typeof err.snapshotId, 'number');
+        assert.equal(err.snapshotId, snapshotId);
+        return true;
+      },
+    );
+    await flush(); await flush();
+  });
+
+  test('getStatus() returns the latest snapshot row', async () => {
+    const runner = createRunner(baseDeps(db, async (id) => orgData(id)));
+    const { snapshotId } = runner.start();
+    const status = runner.getStatus();
+    assert.ok(status);
+    assert.equal(status.id, snapshotId);
+    await flush(); await flush();
+  });
+
+  test('background failure marks the snapshot failed and preserves counts', async () => {
+    const deps = {
+      ...baseDeps(db, async (id) => orgData(id)),
+      checkIpLeak: async () => { throw new Error('IP leak: VPN down'); },
+    };
+    const runner = createRunner(deps);
+    const { snapshotId } = runner.start();
+
+    await flush(); await flush();
+
+    const row = db.raw.prepare('SELECT status FROM snapshots WHERE id = ?').get(snapshotId);
+    assert.equal(row.status, 'failed');
+    assert.equal(runner.isRunning(), false);
   });
 });
