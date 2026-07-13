@@ -8,6 +8,8 @@ services:
       - CHAT_ID=${CHAT_ID}
       - TOPIC_ID=${TOPIC_ID}
       - BASE_DELAY_MS=${BASE_DELAY_MS:-150}
+      - CRAWLER_TOKEN=${CRAWLER_TOKEN}
+      - CONTROL_PORT=7070
     volumes:
       - ./data:/app/data
     depends_on:
@@ -58,6 +60,9 @@ services:
     environment:
       - DB_PATH=/data/orgs.db
       - PORT=3001
+      - SNAPSHOT_PASSWORD=${SNAPSHOT_PASSWORD}
+      - CRAWLER_URL=http://gluetun-eorganizations:7070
+      - CRAWLER_TOKEN=${CRAWLER_TOKEN}
     volumes:
       - ./data:/data:ro
     ports:
